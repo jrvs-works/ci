@@ -1,0 +1,51 @@
+name: Audit new advisories
+description: Runs bun audit on this commit and on its base, and fails only on advisories the change adds. A scheduled or manual run reports everything.
+inputs:
+  level:
+    description: Lowest severity that fails (low, moderate, high, critical).
+    required: false
+    default: high
+  allow:
+    description: File of acknowledged advisory IDs, one per line with a "# reason".
+    required: false
+    default: .github/audit-allow.txt
+  command:
+    description: The audit command; it must print JSON.
+    required: false
+    default: bun audit --json
+  check-name:
+    description: The check whose last green run a push to main compares with.
+    required: false
+    default: Audit
+runs:
+  using: composite
+  steps:
+    - name: Pick what to compare with
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        BEFORE: ${{ github.event.before }}
+        CHECK: ${{ inputs.check-name }}
+        STAMP: ${{ github.action_path }}/../bin/review-stamp.mjs
+      run: |
+        set -euo pipefail
+        if [ "$EVENT" = pull_request ]; then
+          echo "AUDIT_MODE=--base $PR_BASE" >> "$GITHUB_ENV"
+        elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+          # A later push can't hide an advisory an earlier one added.
+          base=$(node "$STAMP" green-base "$BEFORE" "$CHECK")
+          [ -n "$base" ] || { echo "::error title=Audit::Couldn't find the last green $CHECK before $BEFORE"; exit 1; }
+          echo "AUDIT_MODE=--base $base" >> "$GITHUB_ENV"
+        else
+          echo "AUDIT_MODE=--full" >> "$GITHUB_ENV"
+        fi
+    - name: Audit
+      shell: bash
+      env:
+        AUDIT: ${{ github.action_path }}/../bin/audit-new.mjs
+        LEVEL: ${{ inputs.level }}
+        ALLOW: ${{ inputs.allow }}
+        COMMAND: ${{ inputs.command }}
+      run: node "$AUDIT" $AUDIT_MODE --level "$LEVEL" --allow "$ALLOW" -- $COMMAND --audit-level="$LEVEL"
