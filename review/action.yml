@@ -1,0 +1,27 @@
+name: Review stamp
+description: Fails unless every new commit carries a passing Claude review stamp (Agent-Reviewed trailer) for its exact diff.
+inputs:
+  base:
+    description: Compare from this commit. Defaults to the PR base, or the commit before a push.
+    required: false
+    default: ''
+  head:
+    description: Compare up to this commit. Defaults to the PR head, or the pushed commit.
+    required: false
+    default: ''
+  since-green:
+    description: On a push, judge from the last commit whose check of this name passed, so a red commit never ages out. Empty to turn off.
+    required: false
+    default: Review
+runs:
+  using: composite
+  steps:
+    - name: Every new commit has a review stamp
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASE: ${{ inputs.base || (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || github.event.before }}
+        HEAD: ${{ inputs.head || (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || github.sha }}
+        SINCE_GREEN: ${{ github.event_name == 'push' && inputs.since-green != '' && format('--since-green {0}', inputs.since-green) || '' }}
+        STAMP: ${{ github.action_path }}/../bin/review-stamp.mjs
+      run: node "$STAMP" check "$BASE" "$HEAD" $SINCE_GREEN

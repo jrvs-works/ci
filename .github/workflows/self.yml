@@ -1,0 +1,28 @@
+# This repo's own checks: its tests, and the shared workflows from this commit.
+name: Required
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    with:
+      run: bun test
+      bun-version: latest
+  review:
+    name: Review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./review

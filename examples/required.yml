@@ -1,0 +1,28 @@
+# Copy to .github/workflows/required.yml. Require the checks "Test", "Audit"
+# and "Review" (GitHub shows them as "test / Test" and so on) on main.
+name: Required
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 13 * * 1' # weekly full audit
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    uses: jrvs-works/ci/.github/workflows/test.yml@v1
+    # with:
+    #   run: bun run check
+  audit:
+    uses: jrvs-works/ci/.github/workflows/audit.yml@v1
+  review:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    uses: jrvs-works/ci/.github/workflows/review.yml@v1

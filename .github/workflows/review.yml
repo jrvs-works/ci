@@ -1,0 +1,25 @@
+# Reusable "Review" check: every commit a PR or push adds carries a passing
+# Claude review stamp for its exact diff. The review itself runs on the
+# author's machine (`/code-review` in Claude Code, then `bun review-stamp stamp
+# pass`); no model and no token runs here.
+name: Review
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  review:
+    name: Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jrvs-works/ci/review@v1
