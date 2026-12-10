@@ -177,16 +177,47 @@ export function parseStamp(stamp) {
 }
 
 /**
- * The newest GitHub Actions check-run named `check` on a commit: "success", "failure", or "" for none or unfinished.
+ * Whether a check run is the check `check`: named exactly that, or, when a
+ * reusable workflow ran it, "<caller job> / <check>" ("review / Review").
+ * "Audit (full)" stays apart from "Audit", and a nested "a / b / Review" doesn't match.
+ * @param {string} name
+ * @param {string} check
+ */
+export function isCheck(name, check) {
+  if (name === check) return true;
+  const caller = name.endsWith(` / ${check}`) ? name.slice(0, -` / ${check}`.length) : "";
+  return caller !== "" && !caller.includes(" / ");
+}
+
+/**
+ * The newest GitHub Actions run of `check` among a commit's check runs:
+ * "success", "failure", "pending" (not finished), or "" when the check never ran there.
+ * @param {{ id?: number, name: string, status?: string, conclusion?: string | null, app?: { slug?: string } | null }[]} runs
+ * @param {string} check
+ * @returns {"success" | "failure" | "pending" | ""}
+ */
+export function checkConclusion(runs, check) {
+  const last = runs
+    // A job skipped by its `if` (a scheduled run) says nothing about the commit.
+    .filter((r) => r.app?.slug === "github-actions" && isCheck(r.name, check) && r.conclusion !== "skipped" && r.conclusion !== "neutral")
+    .sort((a, b) => (a.id ?? 0) - (b.id ?? 0)) // ids grow; a queued re-run has no started_at yet
+    .at(-1);
+  if (!last) return "";
+  if (last.status && last.status !== "completed") return "pending";
+  return last.conclusion === "success" ? "success" : last.conclusion ? "failure" : "pending";
+}
+
+/**
+ * The newest GitHub Actions run of `check` on a commit: "success", "failure", "pending", or "" for none.
  * @param {string} commit
  * @param {string} check
- * @returns {string}
+ * @returns {"success" | "failure" | "pending" | ""}
  */
 export function githubCheck(commit, check) {
   const repo = process.env.GITHUB_REPOSITORY;
   if (!repo) throw new Error("GITHUB_REPOSITORY isn't set, so check runs can't be looked up");
-  const conclusion = execFileSync("gh", ["api", `repos/${repo}/commits/${commit}/check-runs?check_name=${encodeURIComponent(check)}`, "--jq", `[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.started_at) | last | .conclusion // ""`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  return conclusion === "success" ? "success" : conclusion ? "failure" : "";
+  const out = execFileSync("gh", ["api", "--paginate", `repos/${repo}/commits/${commit}/check-runs?filter=all&per_page=100`, "--jq", ".check_runs[] | {id, name, status, conclusion, app: {slug: .app.slug}}"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  return checkConclusion(out.split("\n").filter(Boolean).map((l) => JSON.parse(l)), check);
 }
 
 /** Git's empty tree: as a base it means "every commit". */
@@ -195,14 +226,37 @@ export function emptyTree(cwd) {
 }
 
 /**
- * Whether this script existed in a commit: commits from before the repo adopted
- * the check have no result to find. False when the script runs from outside the repo.
+ * Whether the repo had adopted `check` at a commit: commits from before it
+ * have no result to find. When this script is committed in the repo, whether
+ * it existed there. Otherwise (the shared action, or node_modules), whether
+ * the commit's workflows call the shared one for that check:
+ * jrvs-works/ci/.github/workflows/review.yml or the jrvs-works/ci/review action.
  * @param {string} commit
  * @param {string} [cwd]
+ * @param {string} [check]
+ * @returns {boolean}
  */
-function adoptedAt(commit, cwd) {
-  const rel = path.relative(realpathSync(git(["rev-parse", "--show-toplevel"], { cwd })), fileURLToPath(import.meta.url));
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return true;
+export function adoptedAt(commit, cwd, check = "Review") {
+  const top = realpathSync(git(["rev-parse", "--show-toplevel"], { cwd }));
+  const rel = path.relative(top, fileURLToPath(import.meta.url));
+  const tracked = !rel.startsWith("..") && !path.isAbsolute(rel) && (() => {
+    try {
+      git(["ls-files", "--error-unmatch", rel], { cwd: top });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  if (!tracked) {
+    const name = check.toLowerCase().replace(/[^a-z0-9-]/g, "");
+    try {
+      git(["grep", "-q", "-E", `jrvs-works/ci/(\\.github/workflows/)?${name}(\\.yml)?@`, commit, "--", ".github/workflows"], { cwd });
+      return true;
+    } catch (err) {
+      if (/** @type {{ status?: number }} */ (err).status === 1) return false; // no match
+      throw err;
+    }
+  }
   try {
     git(["cat-file", "-e", `${commit}:${rel.split(path.sep).join("/")}`], { cwd });
     return true;
@@ -218,10 +272,10 @@ function adoptedAt(commit, cwd) {
  * last commit from before it did; with none of those either, the empty tree.
  * @param {string | undefined} before
  * @param {string} [cwd]
- * @param {{ status?: (commit: string) => string, adopted?: (commit: string) => boolean }} [opts]
+ * @param {{ check?: string, status?: (commit: string) => string, adopted?: (commit: string) => boolean }} [opts]
  * @returns {string | undefined}
  */
-export function greenBase(before, cwd, { status = (c) => githubCheck(c, "Review"), adopted = (c) => adoptedAt(c, cwd) } = {}) {
+export function greenBase(before, cwd, { check = "Review", status = (c) => githubCheck(c, check), adopted = (c) => adoptedAt(c, cwd, check) } = {}) {
   if (!before || NULL_SHA.test(before)) return before;
   for (const commit of git(["rev-list", "--first-parent", before], { cwd }).split("\n").filter(Boolean)) {
     if (!adopted(commit)) return commit;
@@ -242,7 +296,8 @@ export function githubPrReview(commit) {
   const pr = execFileSync("gh", ["api", `repos/${repo}/commits/${commit}/pulls`, "--jq", `[.[] | select(.merged_at != null)] | first | if . then "\\(.number) \\(.head.sha)" else "" end`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   if (!pr) return "made on GitHub with no merged PR behind it (an edit in the web editor?)";
   const [number, headSha] = pr.split(" ");
-  return githubCheck(/** @type {string} */ (headSha), "Review") === "success" ? "" : `merged from PR #${number}, whose Review didn't pass`;
+  const review = githubCheck(/** @type {string} */ (headSha), "Review");
+  return review === "success" ? "" : review === "pending" ? `merged from PR #${number}, whose Review hasn't finished: re-run this when it has` : `merged from PR #${number}, whose Review didn't pass`;
 }
 
 /**
@@ -326,7 +381,7 @@ function stamp(result, base) {
   // The remote's default branch, not this branch's upstream: on a pushed
   // feature branch the upstream already has the commits, and nothing would be stamped.
   const upstream = base ?? (() => {
-    for (const ref of [["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], ["rev-parse", "--abbrev-ref", "@{upstream}"]]) {
+    for (const ref of [["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], ["rev-parse", "--abbrev-ref", "origin/main"], ["rev-parse", "--abbrev-ref", "@{upstream}"]]) {
       try {
         return git(ref);
       } catch {
@@ -395,11 +450,11 @@ function main() {
     else if (cmd === "green-base") {
       if (args.length !== 2) throw new Error("usage: green-base <before> <check>");
       const check = /** @type {string} */ (args[1]);
-      console.log(greenBase(args[0], undefined, { status: (c) => githubCheck(c, check) }) ?? "");
+      console.log(greenBase(args[0], undefined, { check }) ?? "");
     } else if (cmd === "check") {
       const sinceGreen = args[2] === "--since-green" ? args[3] : undefined;
       if (args.length !== 2 && !(args.length === 4 && sinceGreen)) throw new Error("usage: check <base> <head> [--since-green <check>]");
-      const base = sinceGreen ? greenBase(args[0], undefined, { status: (c) => githubCheck(c, sinceGreen) }) : args[0];
+      const base = sinceGreen ? greenBase(args[0], undefined, { check: sinceGreen }) : args[0];
       const problems = checkRange(base, /** @type {string} */ (args[1]), undefined, {
         warn: (w) => console.log(`::warning title=Review::${w.commit.slice(0, 12)} ${w.subject}: ${w.problem}`),
       });

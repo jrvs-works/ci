@@ -162,6 +162,11 @@ export function parseArgs(argv) {
   return out;
 }
 
+/** git's empty tree (SHA-1 or SHA-256): green-base's answer when nothing passed yet. */
+function emptyTree() {
+  return execFileSync("git", ["hash-object", "-t", "tree", "/dev/null"], { encoding: "utf8" }).trim();
+}
+
 /** @param {Advisory} a */
 function line(a) {
   return `  ${a.id}${a.severity ? ` (${a.severity})` : ""}${a.pkg ? ` in ${a.pkg}` : ""}${a.title ? `: ${a.title}` : ""}`;
@@ -178,6 +183,15 @@ function main() {
   const allowed = readAllowList(opts.allow);
   try {
     const head = runAudit(opts.command, process.cwd());
+    // git's empty tree as the base: the repo's first commits already call the
+    // check and none passed yet, so there is nothing to compare with. Report
+    // what is there without failing; the weekly "Audit (full)" owns those.
+    if (!opts.full && opts.base === emptyTree()) {
+      const found = head.filter((a) => !allowed.has(a.id) && atOrAbove(a, opts.level));
+      console.log(`::notice title=Audit::No earlier Audit to compare with, so nothing counts as new. ${found.length} advisories at ${opts.level} or above are on this commit; "Audit (full)" reports them.`);
+      if (found.length) console.log(found.map(line).join("\n"));
+      process.exit(0);
+    }
     if (opts.full) {
       const found = head.filter((a) => !allowed.has(a.id) && atOrAbove(a, opts.level));
       console.log(found.length ? `${found.length} advisories at ${opts.level} or above:\n${found.map(line).join("\n")}` : "no advisories");
