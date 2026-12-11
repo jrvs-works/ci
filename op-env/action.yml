@@ -1,0 +1,39 @@
+name: Load from 1Password
+description: Copies the named variables from a 1Password Environment into the job's environment, masked. A missing token, Environment or key fails the step.
+inputs:
+  keys:
+    description: Space-separated variable names to load.
+    required: true
+  environment-id:
+    description: The 1Password Environment's id (the caller's OP_ENVIRONMENT_ID variable).
+    required: true
+  service-account-token:
+    description: A 1Password service account token with read access to the Environment.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: 1password/install-cli-action@1a3160d5e9de1ae0803eaa08a88746f5ae3daa50 # v4.1.0
+    - name: Load ${{ inputs.keys }}
+      shell: bash
+      env:
+        OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.service-account-token }}
+        OP_ENVIRONMENT_ID: ${{ inputs.environment-id }}
+        KEYS: ${{ inputs.keys }}
+      run: |
+        set -euo pipefail
+        [ -n "$OP_SERVICE_ACCOUNT_TOKEN" ] || { echo "::error title=1Password::Set the OP_SERVICE_ACCOUNT_TOKEN secret"; exit 1; }
+        [ -n "$OP_ENVIRONMENT_ID" ] || { echo "::error title=1Password::Set the OP_ENVIRONMENT_ID variable"; exit 1; }
+        # --no-masking: op would otherwise rewrite the ::add-mask:: lines it prints.
+        op run --no-masking --environment "$OP_ENVIRONMENT_ID" -- bash -c '
+          set -euo pipefail
+          for k in $KEYS; do
+            v="${!k-}"
+            if [ -z "$v" ]; then
+              echo "::error title=1Password::$k is missing from the Environment"
+              exit 1
+            fi
+            while IFS= read -r line; do [ -z "$line" ] || echo "::add-mask::$line"; done <<< "$v"
+            delim="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d " \n")"
+            printf "%s<<%s\n%s\n%s\n" "$k" "$delim" "$v" "$delim" >> "$GITHUB_ENV"
+          done'
