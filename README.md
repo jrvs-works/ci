@@ -27,7 +27,7 @@ With `paths`, give each site its own `environment`: the last deploy is looked up
 
 The workflow uses its own actions at `@v1`, so move the `v1` tag right after a change to them merges.
 
-The deploy command gets `TARGET` (`production` or `preview`), `SHA` and, for a preview, `PR`.
+The build and deploy commands get `TARGET` (`production` or `preview`), `SHA`, `BRANCH` (main, or a preview's PR branch) and, for a preview, `PR`.
 
 ## The review stamp
 
