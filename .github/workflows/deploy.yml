@@ -14,8 +14,8 @@
 #   is already green deploys straight away (the caller also listens for
 #   `pull_request: labeled`).
 #
-# The deploy command gets TARGET (production|preview), SHA and, for previews,
-# PR. Credentials come from the caller's 1Password Environment, loaded with its
+# The build and deploy commands get TARGET (production|preview), SHA, BRANCH
+# (the default branch, or a preview's PR branch) and, for previews, PR. Credentials come from the caller's 1Password Environment, loaded with its
 # OP_SERVICE_ACCOUNT_TOKEN secret; a missing one is a red run, never a silent
 # skip. There is no manual trigger: nothing deploys without green CI. To
 # redeploy, re-run the last green Deploy run.
@@ -38,7 +38,7 @@ on:
         type: string
         required: true
       run:
-        description: The deploy command. Gets TARGET (production|preview), SHA and PR.
+        description: The deploy command. Gets TARGET (production|preview), SHA, BRANCH and PR.
         type: string
         required: true
       build:
@@ -136,6 +136,7 @@ jobs:
       mode: ${{ steps.decide.outputs.mode }}
       sha: ${{ steps.decide.outputs.sha }}
       pr: ${{ steps.decide.outputs.pr }}
+      branch: ${{ steps.decide.outputs.branch }}
     steps:
       - name: Decide
         id: decide
@@ -204,7 +205,7 @@ jobs:
                   fi
                 fi
               fi
-              { echo "mode=production"; echo "sha=$RUN_SHA"; echo "pr="; } >> "$GITHUB_OUTPUT"
+              { echo "mode=production"; echo "sha=$RUN_SHA"; echo "pr="; echo "branch=$DEFAULT_BRANCH"; } >> "$GITHUB_OUTPUT"
               exit 0
             fi
             [ "$RUN_EVENT" = pull_request ] || skip "CI ran on $RUN_EVENT, which never deploys."
@@ -228,7 +229,7 @@ jobs:
           [ "$(jq -r .state <<< "$pr_json")" = open ] || skip "PR #$pr is closed."
           [ "$(jq -r .head.sha <<< "$pr_json")" = "$sha" ] || skip "$sha is no longer the head of PR #$pr."
           jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<< "$pr_json" > /dev/null || skip "PR #$pr has no $LABEL label, so no preview."
-          { echo "mode=preview"; echo "sha=$sha"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+          { echo "mode=preview"; echo "sha=$sha"; echo "pr=$pr"; echo "branch=$(jq -r .head.ref <<< "$pr_json")"; } >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy
@@ -250,6 +251,7 @@ jobs:
       TARGET: ${{ needs.gate.outputs.mode }}
       SHA: ${{ needs.gate.outputs.sha }}
       PR: ${{ needs.gate.outputs.pr }}
+      BRANCH: ${{ needs.gate.outputs.branch }}
       WRANGLER_SEND_METRICS: 'false'
     defaults:
       run:
