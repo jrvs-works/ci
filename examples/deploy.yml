@@ -1,0 +1,47 @@
+# Copy to .github/workflows/deploy.yml. It deploys after the workflow named "CI"
+# goes green: production on a push to main, and (with previews: true) a preview
+# for a same-repo PR labelled "preview". Like every workflow_run trigger, it is
+# read from the default branch, so it does nothing until merged.
+#
+# Needs the OP_SERVICE_ACCOUNT_TOKEN secret and the OP_ENVIRONMENT_ID variable
+# (org-wide in jrvs-works), and a "production" environment (plus "preview" for
+# previews).
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  # Only with previews: a label added to a PR whose CI is already green.
+  # pull_request:
+  #   types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: jrvs-works/ci/.github/workflows/deploy.yml@v1
+    permissions:
+      contents: write # the release tag
+      actions: write # cancel an overtaken run
+      pull-requests: read
+      deployments: read
+    with:
+      name: my-site
+      # Gets TARGET (production|preview), SHA and PR. A preview must never
+      # replace production: upload a version under an alias instead.
+      run: |
+        if [ "$TARGET" = preview ]; then bunx wrangler versions upload --preview-alias "pr-$PR"
+        else bunx wrangler deploy; fi
+      op-environment-id: ${{ vars.OP_ENVIRONMENT_ID }}
+      health-url: https://example.com/
+      url: https://example.com
+      # build: bun run build
+      # paths: '^(apps/site/|bun\.lock$|\.bun-version$)'
+      # worker-secrets: |
+      #   SITE_ --name my-site
+      # release: v
+      # previews: true
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

@@ -1,6 +1,6 @@
 # jrvs-works/ci
 
-Shared CI for JRVS.works and friends (RANDSUM included): three required checks every repo runs the same way.
+Shared CI for JRVS.works and friends (RANDSUM included): three required checks every repo runs the same way, and one deploy.
 
 | Check | What it proves | Where it runs |
 | --- | --- | --- |
@@ -13,6 +13,21 @@ Shared CI for JRVS.works and friends (RANDSUM included): three required checks e
 1. Copy [`examples/required.yml`](examples/required.yml) to `.github/workflows/required.yml`.
 2. Add the stamp command: `bun add -d github:jrvs-works/ci#v1`.
 3. In the branch ruleset for `main`, require `test / Test`, `audit / Audit` and `review / Review`.
+
+## Deploy
+
+Every site deploys the same way, and only after CI is green: [`deploy.yml`](.github/workflows/deploy.yml), called from a workflow on `workflow_run` (copy [`examples/deploy.yml`](examples/deploy.yml)).
+
+- **Production:** CI passed on a push to main and the commit is still main's head. One deploy at a time per site, and a run overtaken while it queued cancels itself. With `paths`, a site in a monorepo deploys only when something since its last successful deploy touches it.
+- **Previews:** off unless the caller sets `previews: true`, and then only for a same-repo PR with the `preview` label, once CI is green on its head.
+- **Credentials:** loaded from the caller's 1Password Environment (`op-env/`), never stored in GitHub except the service account token. `worker-secrets` re-applies a Worker's runtime secrets from the same Environment (`worker-secrets/`).
+- **After the deploy:** an optional `health-url` must answer, and an optional `release` prefix tags the commit `<prefix>YYYY.MM.DD` with a GitHub release.
+
+With `paths`, give each site its own `environment`: the last deploy is looked up per environment. Re-running a Deploy run deploys whatever changed.
+
+The workflow uses its own actions at `@v1`, so move the `v1` tag right after a change to them merges.
+
+The deploy command gets `TARGET` (`production` or `preview`), `SHA` and, for a preview, `PR`.
 
 ## The review stamp
 

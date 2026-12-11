@@ -1,0 +1,347 @@
+# Reusable "Deploy": ships a commit only after CI is green on it.
+#
+# Call it from a workflow triggered by `workflow_run` on CI (see
+# examples/deploy.yml). Two modes:
+#
+# - production: CI passed on a push to the default branch, the commit is still
+#   that branch's head, and (with `paths`) something since the last successful
+#   deploy touches what this site ships. One deploy at a time per site; a run
+#   overtaken while it queued cancels itself, so production's history never
+#   names a commit it didn't run.
+# - preview (only with `previews: true`): off by default. A same-repo pull
+#   request with the `preview` label deploys a preview once CI is green on its
+#   head, and again on every later green head. Adding the label to a PR whose CI
+#   is already green deploys straight away (the caller also listens for
+#   `pull_request: labeled`).
+#
+# The deploy command gets TARGET (production|preview), SHA and, for previews,
+# PR. Credentials come from the caller's 1Password Environment, loaded with its
+# OP_SERVICE_ACCOUNT_TOKEN secret; a missing one is a red run, never a silent
+# skip. There is no manual trigger: nothing deploys without green CI. To
+# redeploy, re-run the last green Deploy run.
+#
+# SECURITY: workflow_run runs with the repo's secrets. Only commits whose head
+# repository is this one deploy (never a fork's), the checkout never keeps a
+# token, and nothing from the triggering run's artifacts is used. Credentials
+# load before any of the commit's code runs, and the 1Password token is never in
+# the environment of a later step. A preview still runs the PR's own code next
+# to the deploy keys (the Cloudflare token), so only people who can label PRs
+# (triage or write access) can start one; never set previews on a repo that
+# takes outside contributors' branches.
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The site's name, for logs and the concurrency group (e.g. kith, salvageunion-io).
+        type: string
+        required: true
+      run:
+        description: The deploy command. Gets TARGET (production|preview), SHA and PR.
+        type: string
+        required: true
+      build:
+        description: Optional build command, run before the deploy.
+        type: string
+        default: ''
+      op-environment-id:
+        description: The 1Password Environment holding the credentials (pass vars.OP_ENVIRONMENT_ID).
+        type: string
+        required: true
+      keys:
+        description: Variables to load from the Environment for the deploy.
+        type: string
+        default: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+      worker-secrets:
+        description: >-
+          Optional, one Worker per line: a key prefix, then wrangler arguments
+          (e.g. "KITH_ --name kith"). Every <prefix><NAME> key becomes the
+          Worker secret <NAME> before production deploys.
+        type: string
+        default: ''
+      health-url:
+        description: A URL that must answer after a production deploy.
+        type: string
+        default: ''
+      url:
+        description: The production URL, shown on the deployment.
+        type: string
+        default: ''
+      environment:
+        description: The GitHub environment production deploys to.
+        type: string
+        default: production
+      paths:
+        description: >-
+          Optional extended regex. When set, production deploys only if a file
+          changed since the last successful deploy to `environment` matches it,
+          so every site with `paths` needs an environment of its own.
+        type: string
+        default: ''
+      release:
+        description: Tag prefix for a dated release after a verified production deploy (e.g. "v" or "kith-v"). Empty for none.
+        type: string
+        default: ''
+      release-latest:
+        description: Mark that release as the repo's latest.
+        type: boolean
+        default: true
+      previews:
+        description: Allow preview deploys of labelled pull requests.
+        type: boolean
+        default: false
+      preview-label:
+        description: The label that turns a PR's previews on.
+        type: string
+        default: preview
+      ci-workflow:
+        description: The name of the workflow whose green run a labelled PR waits for.
+        type: string
+        default: CI
+      node-version:
+        description: Node for tools that run under it. Empty to skip.
+        type: string
+        default: '22'
+      working-directory:
+        type: string
+        default: .
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      deployments: read
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+      sha: ${{ steps.decide.outputs.sha }}
+      pr: ${{ steps.decide.outputs.pr }}
+    steps:
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          NAME: ${{ inputs.name }}
+          PATHS: ${{ inputs.paths }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          PREVIEWS: ${{ inputs.previews }}
+          LABEL: ${{ inputs.preview-label }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # workflow_run
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          # pull_request: labeled
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ADDED_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          skip() { echo "::notice title=Deploy $NAME::$1"; echo "mode=none" >> "$GITHUB_OUTPUT"; exit 0; }
+          api() { gh api "$@"; } # any API failure fails the run: a flaky API never skips a deploy in silence
+
+          if [ "$EVENT" = workflow_run ]; then
+            [ "$RUN_CONCLUSION" = success ] || skip "CI was $RUN_CONCLUSION, so nothing deploys."
+            [ "$RUN_REPO" = "$GITHUB_REPOSITORY" ] || skip "$RUN_REPO is not this repository."
+            if [ "$RUN_EVENT" = push ]; then
+              [ "$RUN_BRANCH" = "$DEFAULT_BRANCH" ] || skip "$RUN_BRANCH is not $DEFAULT_BRANCH."
+              head=$(api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
+              [ "$head" = "$RUN_SHA" ] || skip "$RUN_SHA is no longer the head of $DEFAULT_BRANCH; the newer commit deploys instead."
+              if [ -n "$PATHS" ] && [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+                echo "::notice title=Deploy $NAME::A re-run deploys whatever changed."
+              elif [ -n "$PATHS" ]; then
+                last=$(api "repos/$GITHUB_REPOSITORY/deployments?environment=$ENVIRONMENT&per_page=30" --jq '.[] | "\(.id) \(.sha)"' |
+                  while read -r id sha; do
+                    state=$(api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""') || exit 1
+                    if [ "$state" = success ]; then echo "$sha"; break; fi
+                  done)
+                if [ -z "$last" ]; then
+                  echo "::notice title=Deploy $NAME::No earlier successful deploy, so this one ships."
+                else
+                  if ! status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last...$RUN_SHA" --jq .status 2> err); then
+                    grep -q "HTTP 404" err || { cat err; exit 1; }
+                    echo "::notice title=Deploy $NAME::The deployed $last is gone from history, so this one ships."
+                    status=gone
+                  fi
+                  if [ "$status" = behind ] || [ "$status" = identical ]; then skip "$RUN_SHA is not ahead of the deployed $last."; fi
+                  if [ "$status" = ahead ]; then
+                    # One page lists at most 300 files: a bigger change deploys rather than guess.
+                    cmp=$(api "repos/$GITHUB_REPOSITORY/compare/$last...$RUN_SHA")
+                    if [ "$(jq '.files // [] | length' <<< "$cmp")" -lt 300 ]; then
+                      files=$(jq -r '.files // [] | .[].filename' <<< "$cmp")
+                      rc=0; grep -E "$PATHS" <<< "$files" > /dev/null || rc=$?
+                      [ "$rc" -le 1 ] || { echo "::error title=Deploy $NAME::paths is not a valid extended regex"; exit 1; }
+                      [ "$rc" -eq 0 ] || skip "Nothing since $last touches $NAME, so nothing deploys."
+                    fi
+                  fi
+                fi
+              fi
+              { echo "mode=production"; echo "sha=$RUN_SHA"; echo "pr="; } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [ "$RUN_EVENT" = pull_request ] || skip "CI ran on $RUN_EVENT, which never deploys."
+            sha="$RUN_SHA"; pr="$RUN_PR"
+          elif [ "$EVENT" = pull_request ]; then
+            [ "$ADDED_LABEL" = "$LABEL" ] || skip "Only the $LABEL label starts a preview."
+            [ "$PR_REPO" = "$GITHUB_REPOSITORY" ] || skip "A fork's pull request never deploys."
+            sha="$PR_SHA"; pr="$PR_NUMBER"
+            # Only once CI is green on this head; if it is still running, its completion deploys.
+            conclusion=$(api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$sha&event=pull_request&per_page=50" \
+              --jq "[.workflow_runs[] | select(.name == env.CI_WORKFLOW)] | sort_by(.created_at) | last | .conclusion // \"\"")
+            [ "$conclusion" = success ] || skip "$CI_WORKFLOW is not green on $sha yet; the preview deploys when it is."
+          else
+            skip "$EVENT never deploys."
+          fi
+
+          # A preview.
+          [ "$PREVIEWS" = true ] || skip "Previews are off for $NAME."
+          [ -n "$pr" ] || skip "No pull request for $sha."
+          pr_json=$(api "repos/$GITHUB_REPOSITORY/pulls/$pr")
+          [ "$(jq -r .state <<< "$pr_json")" = open ] || skip "PR #$pr is closed."
+          [ "$(jq -r .head.sha <<< "$pr_json")" = "$sha" ] || skip "$sha is no longer the head of PR #$pr."
+          jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<< "$pr_json" > /dev/null || skip "PR #$pr has no $LABEL label, so no preview."
+          { echo "mode=preview"; echo "sha=$sha"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy
+    needs: gate
+    if: needs.gate.outputs.mode == 'production' || needs.gate.outputs.mode == 'preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ needs.gate.outputs.mode == 'production' && inputs.environment || 'preview' }}
+      url: ${{ needs.gate.outputs.mode == 'production' && inputs.url || '' }}
+    permissions:
+      contents: write # the release tag; nothing else is written
+      actions: write # to cancel a run overtaken while it queued
+      pull-requests: read # a preview re-checks its PR
+    concurrency:
+      group: deploy-${{ inputs.name }}-${{ needs.gate.outputs.mode }}${{ needs.gate.outputs.pr && format('-{0}', needs.gate.outputs.pr) || '' }}
+      cancel-in-progress: false
+    env:
+      TARGET: ${{ needs.gate.outputs.mode }}
+      SHA: ${{ needs.gate.outputs.sha }}
+      PR: ${{ needs.gate.outputs.pr }}
+      WRANGLER_SEND_METRICS: 'false'
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Still the head, now that it's this run's turn
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          LABEL: ${{ inputs.preview-label }}
+        working-directory: .
+        run: |
+          if [ "$TARGET" = production ]; then head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          else
+            pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            head=$(jq -r .head.sha <<< "$pr_json")
+            if [ "$(jq -r .state <<< "$pr_json")" != open ] || ! jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<< "$pr_json" > /dev/null; then
+              head="closed or unlabelled"
+            fi
+          fi
+          [ "$head" != "$SHA" ] || exit 0
+          echo "::notice title=Superseded::$SHA was overtaken by $head while it waited"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+          sleep 120 # the cancel lands while this waits
+          exit 1
+      # Before any of the commit's code runs, so none of it can reach the 1Password token.
+      - uses: jrvs-works/ci/op-env@v1
+        with:
+          keys: ${{ inputs.keys }}
+          environment-id: ${{ inputs.op-environment-id }}
+          service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - name: Bun version
+        id: bun
+        working-directory: .
+        run: |
+          if [ -f .bun-version ]; then echo "version=$(tr -d '[:space:]' < .bun-version)" >> "$GITHUB_OUTPUT"
+          else echo "version=latest" >> "$GITHUB_OUTPUT"; fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun.outputs.version }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: inputs.node-version != ''
+        with:
+          node-version: ${{ inputs.node-version }}
+      - run: bun install --frozen-lockfile
+      - name: Build
+        if: inputs.build != ''
+        env:
+          BUILD: ${{ inputs.build }}
+        run: bash -eo pipefail -c "$BUILD"
+      - uses: jrvs-works/ci/worker-secrets@v1
+        if: needs.gate.outputs.mode == 'production' && inputs.worker-secrets != ''
+        with:
+          workers: ${{ inputs.worker-secrets }}
+          working-directory: ${{ inputs.working-directory }}
+          environment-id: ${{ inputs.op-environment-id }}
+          service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      - name: Deploy (${{ needs.gate.outputs.mode }})
+        env:
+          RUN: ${{ inputs.run }}
+        run: bash -eo pipefail -c "$RUN"
+      - name: Verify the deploy
+        if: needs.gate.outputs.mode == 'production' && inputs.health-url != ''
+        env:
+          HEALTH_URL: ${{ inputs.health-url }}
+        run: curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors --max-time 20 -o /dev/null "$HEALTH_URL"
+      - name: Tag the release
+        if: needs.gate.outputs.mode == 'production' && inputs.release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          P: ${{ inputs.release }}
+          LATEST: ${{ inputs.release-latest }}
+        working-directory: .
+        run: |
+          set -euo pipefail
+          [[ "$P" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error title=Release::release must be letters, digits, - or _ (got '$P')"; exit 1; }
+          # A re-run of a deploy that was already released tags nothing new.
+          dated="^${P}[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$"
+          refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$P" --jq '.[] | "\(.object.sha) \(.ref)"')
+          already=$(awk -v sha="$SHA" '$1 == sha { sub("refs/tags/", "", $2); print $2 }' <<< "$refs" | grep -E "$dated" || true)
+          if [ -n "$already" ]; then echo "::notice title=Release::$SHA is already $already"; exit 0; fi
+          # Notes cover the PRs since this prefix's last release.
+          prev=$(awk '{ sub("refs/tags/", "", $2); print $2 }' <<< "$refs" | { grep -E "$dated" || true; } | sort -V | tail -n 1)
+          day=$(date -u +%Y.%m.%d)
+          # The day's first is <prefix>YYYY.MM.DD, then .2, .3: one past the highest taken.
+          # Another site's deploy can take the same tag at the same moment, so try the next.
+          for attempt in 1 2 3 4 5; do
+            taken=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$P$day" --jq '.[].ref')
+            tag="$P$day"
+            if [ -n "$taken" ]; then
+              top=$(sed -n "s|^refs/tags/$P${day//./\\.}\.\([0-9][0-9]*\)$|\1|p" <<< "$taken" | sort -n | tail -n 1)
+              tag="$P$day.$(( ${top:-1} + 1 ))"
+            fi
+            args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$tag" --generate-notes)
+            [ -z "$prev" ] || args+=(--notes-start-tag "$prev")
+            if [ "$LATEST" = true ]; then args+=(--latest); else args+=(--latest=false); fi
+            if gh release create "$tag" "${args[@]}"; then break; fi
+            [ "$attempt" -lt 5 ] || exit 1
+            sleep $((attempt * 3))
+          done
+          echo "::notice title=Release::Deployed and tagged $SHA as $tag"

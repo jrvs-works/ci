@@ -1,0 +1,62 @@
+name: Sync Worker secrets
+description: >-
+  Pushes Workers' runtime secrets from a 1Password Environment, so 1Password is
+  where they are edited and every deploy re-applies them. Needs the 1Password
+  CLI (the op-env action installs it), Node, and the Cloudflare credentials
+  wrangler reads.
+inputs:
+  workers:
+    description: >-
+      One Worker per line: a key prefix, then wrangler arguments, e.g.
+      "KITH_ --name kith". Every key named <prefix><NAME> becomes that Worker's
+      secret <NAME>, in one `wrangler secret bulk`. Keys without the prefix are
+      never sent. A prefix with no keys warns and changes nothing.
+    required: true
+  working-directory:
+    description: Where wrangler runs.
+    required: false
+    default: .
+  environment-id:
+    description: The 1Password Environment's id.
+    required: true
+  service-account-token:
+    description: A 1Password service account token with read access to the Environment.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Sync Worker secrets
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.service-account-token }}
+        OP_ENVIRONMENT_ID: ${{ inputs.environment-id }}
+        WORKERS: ${{ inputs.workers }}
+      run: |
+        set -euo pipefail
+        file="$(mktemp)"
+        trap 'rm -f "$file"' EXIT
+        # The list comes in on fd 3, so op and wrangler can't read it off stdin.
+        while IFS= read -r line <&3; do
+          [ -n "${line// }" ] || continue
+          # shellcheck disable=SC2086 # a prefix, then wrangler flags
+          set -- $line
+          prefix="$1"; shift
+          # --no-masking: op would otherwise rewrite the ::add-mask:: lines.
+          PREFIX="$prefix" op run --no-masking --environment "$OP_ENVIRONMENT_ID" -- node -e '
+            const p = process.env.PREFIX, out = {};
+            for (const [k, v] of Object.entries(process.env))
+              if (k.startsWith(p) && k.length > p.length && v) {
+                for (const line of v.split("\n")) if (line) console.log(`::add-mask::${line}`);
+                out[k.slice(p.length)] = v;
+              }
+            require("fs").writeFileSync(process.argv[1], JSON.stringify(out));
+          ' "$file"
+          names="$(node -e 'console.log(Object.keys(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))).sort().join(" "))' "$file")"
+          if [ -z "$names" ]; then
+            echo "::warning title=Worker secrets::No ${prefix}* keys in the 1Password Environment, so that Worker keeps the secrets it has."
+            continue
+          fi
+          echo "Syncing $prefix* as Worker secrets: $names"
+          bunx wrangler secret bulk "$file" "$@"
+        done 3<<< "$WORKERS"
