@@ -99,6 +99,10 @@ on:
         description: The name of the workflow whose green run a labelled PR waits for.
         type: string
         default: CI
+      fetch-depth:
+        description: Commits to fetch (0 for all history and tags, e.g. to rebuild released versions).
+        type: number
+        default: 1
       node-version:
         description: Node for tools that run under it. Empty to skip.
         type: string
@@ -274,6 +278,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.gate.outputs.sha }}
+          fetch-depth: ${{ inputs.fetch-depth }}
           persist-credentials: false
       - name: Bun version
         id: bun
