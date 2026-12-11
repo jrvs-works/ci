@@ -3,7 +3,7 @@
 # Call it from a workflow triggered by `workflow_run` on CI (see
 # examples/deploy.yml). Two modes:
 #
-# - production: CI passed on a push to the default branch, the commit is still
+# - production: CI passed on a push to (or a manual run on) the default branch, the commit is still
 #   that branch's head, and (with `paths`) something since the last successful
 #   deploy touches what this site ships. One deploy at a time per site; a run
 #   overtaken while it queued cancels itself, so production's history never
@@ -165,7 +165,8 @@ jobs:
           if [ "$EVENT" = workflow_run ]; then
             [ "$RUN_CONCLUSION" = success ] || skip "CI was $RUN_CONCLUSION, so nothing deploys."
             [ "$RUN_REPO" = "$GITHUB_REPOSITORY" ] || skip "$RUN_REPO is not this repository."
-            if [ "$RUN_EVENT" = push ]; then
+            # A push, or CI run by hand on the default branch: both are green on that commit.
+            if [ "$RUN_EVENT" = push ] || [ "$RUN_EVENT" = workflow_dispatch ]; then
               [ "$RUN_BRANCH" = "$DEFAULT_BRANCH" ] || skip "$RUN_BRANCH is not $DEFAULT_BRANCH."
               head=$(api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
               [ "$head" = "$RUN_SHA" ] || skip "$RUN_SHA is no longer the head of $DEFAULT_BRANCH; the newer commit deploys instead."
@@ -293,6 +294,11 @@ jobs:
         if: inputs.node-version != ''
         with:
           node-version: ${{ inputs.node-version }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
       - name: Build
         if: inputs.build != ''
