@@ -22,9 +22,9 @@
 #
 # SECURITY: workflow_run runs with the repo's secrets. Only commits whose head
 # repository is this one deploy (never a fork's), the checkout never keeps a
-# token, and nothing from the triggering run's artifacts is used. Credentials
-# load before any of the commit's code runs, and the 1Password token is never in
-# the environment of a later step. A preview still runs the PR's own code next
+# token, and nothing from the triggering run's artifacts is used. Production
+# loads its keys only after install and build; a preview loads them before any
+# of the PR's code runs, so that code never sees the 1Password token. A preview still runs the PR's own code next
 # to the deploy keys (the Cloudflare token), so only people who can label PRs
 # (triage or write access) can start one; never set previews on a repo that
 # takes outside contributors' branches.
@@ -81,6 +81,10 @@ on:
         default: ''
       release:
         description: Tag prefix for a dated release after a verified production deploy (e.g. "v" or "kith-v"). Empty for none.
+        type: string
+        default: ''
+      release-title:
+        description: Text before the tag in the release's title (e.g. "Kith"). Empty for the bare tag.
         type: string
         default: ''
       release-latest:
@@ -271,8 +275,12 @@ jobs:
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
           sleep 120 # the cancel lands while this waits
           exit 1
-      # Before any of the commit's code runs, so none of it can reach the 1Password token.
+      # A preview loads its keys before any of the PR's code runs, so that code can
+      # never reach the 1Password token (it does see the deploy keys, which a
+      # preview needs). Production loads them after the build instead, so
+      # dependencies' install and build scripts never run next to the keys.
       - uses: jrvs-works/ci/op-env@v1
+        if: needs.gate.outputs.mode == 'preview'
         with:
           keys: ${{ inputs.keys }}
           environment-id: ${{ inputs.op-environment-id }}
@@ -308,6 +316,12 @@ jobs:
         env:
           BUILD: ${{ inputs.build }}
         run: bash -eo pipefail -c "$BUILD"
+      - uses: jrvs-works/ci/op-env@v1
+        if: needs.gate.outputs.mode == 'production'
+        with:
+          keys: ${{ inputs.keys }}
+          environment-id: ${{ inputs.op-environment-id }}
+          service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
       - uses: jrvs-works/ci/worker-secrets@v1
         if: needs.gate.outputs.mode == 'production' && inputs.worker-secrets != ''
         with:
@@ -330,6 +344,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           P: ${{ inputs.release }}
           LATEST: ${{ inputs.release-latest }}
+          TITLE: ${{ inputs.release-title }}
         working-directory: .
         run: |
           set -euo pipefail
@@ -351,7 +366,7 @@ jobs:
               top=$(sed -n "s|^refs/tags/$P${day//./\\.}\.\([0-9][0-9]*\)$|\1|p" <<< "$taken" | sort -n | tail -n 1)
               tag="$P$day.$(( ${top:-1} + 1 ))"
             fi
-            args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$tag" --generate-notes)
+            args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "${TITLE:+$TITLE }$tag" --generate-notes)
             [ -z "$prev" ] || args+=(--notes-start-tag "$prev")
             if [ "$LATEST" = true ]; then args+=(--latest); else args+=(--latest=false); fi
             if gh release create "$tag" "${args[@]}"; then break; fi
