@@ -3,7 +3,7 @@
 # Call it from a workflow triggered by `workflow_run` on CI (see
 # examples/deploy.yml). Two modes:
 #
-# - production: CI passed on a push to the default branch, the commit is still
+# - production: CI passed on a push to (or a manual run on) the default branch, the commit is still
 #   that branch's head, and (with `paths`) something since the last successful
 #   deploy touches what this site ships. One deploy at a time per site; a run
 #   overtaken while it queued cancels itself, so production's history never
@@ -22,9 +22,9 @@
 #
 # SECURITY: workflow_run runs with the repo's secrets. Only commits whose head
 # repository is this one deploy (never a fork's), the checkout never keeps a
-# token, and nothing from the triggering run's artifacts is used. Credentials
-# load before any of the commit's code runs, and the 1Password token is never in
-# the environment of a later step. A preview still runs the PR's own code next
+# token, and nothing from the triggering run's artifacts is used. Production
+# loads its keys only after install and build; a preview loads them before any
+# of the PR's code runs, so that code never sees the 1Password token. A preview still runs the PR's own code next
 # to the deploy keys (the Cloudflare token), so only people who can label PRs
 # (triage or write access) can start one; never set previews on a repo that
 # takes outside contributors' branches.
@@ -42,7 +42,7 @@ on:
         type: string
         required: true
       build:
-        description: Optional build command, run before the deploy.
+        description: Optional build command, run at the repo root before the deploy.
         type: string
         default: ''
       op-environment-id:
@@ -83,6 +83,10 @@ on:
         description: Tag prefix for a dated release after a verified production deploy (e.g. "v" or "kith-v"). Empty for none.
         type: string
         default: ''
+      release-title:
+        description: Text before the tag in the release's title (e.g. "Kith"). Empty for the bare tag.
+        type: string
+        default: ''
       release-latest:
         description: Mark that release as the repo's latest.
         type: boolean
@@ -108,6 +112,7 @@ on:
         type: string
         default: '22'
       working-directory:
+        description: Where the deploy command and the Worker secrets sync run.
         type: string
         default: .
     secrets:
@@ -165,7 +170,8 @@ jobs:
           if [ "$EVENT" = workflow_run ]; then
             [ "$RUN_CONCLUSION" = success ] || skip "CI was $RUN_CONCLUSION, so nothing deploys."
             [ "$RUN_REPO" = "$GITHUB_REPOSITORY" ] || skip "$RUN_REPO is not this repository."
-            if [ "$RUN_EVENT" = push ]; then
+            # A push, or CI run by hand on the default branch: both are green on that commit.
+            if [ "$RUN_EVENT" = push ] || [ "$RUN_EVENT" = workflow_dispatch ]; then
               [ "$RUN_BRANCH" = "$DEFAULT_BRANCH" ] || skip "$RUN_BRANCH is not $DEFAULT_BRANCH."
               head=$(api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
               [ "$head" = "$RUN_SHA" ] || skip "$RUN_SHA is no longer the head of $DEFAULT_BRANCH; the newer commit deploys instead."
@@ -269,8 +275,12 @@ jobs:
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
           sleep 120 # the cancel lands while this waits
           exit 1
-      # Before any of the commit's code runs, so none of it can reach the 1Password token.
+      # A preview loads its keys before any of the PR's code runs, so that code can
+      # never reach the 1Password token (it does see the deploy keys, which a
+      # preview needs). Production loads them after the build instead, so
+      # dependencies' install and build scripts never run next to the keys.
       - uses: jrvs-works/ci/op-env@v1
+        if: needs.gate.outputs.mode == 'preview'
         with:
           keys: ${{ inputs.keys }}
           environment-id: ${{ inputs.op-environment-id }}
@@ -293,12 +303,25 @@ jobs:
         if: inputs.node-version != ''
         with:
           node-version: ${{ inputs.node-version }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
+        working-directory: .
       - name: Build
         if: inputs.build != ''
+        working-directory: .
         env:
           BUILD: ${{ inputs.build }}
         run: bash -eo pipefail -c "$BUILD"
+      - uses: jrvs-works/ci/op-env@v1
+        if: needs.gate.outputs.mode == 'production'
+        with:
+          keys: ${{ inputs.keys }}
+          environment-id: ${{ inputs.op-environment-id }}
+          service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
       - uses: jrvs-works/ci/worker-secrets@v1
         if: needs.gate.outputs.mode == 'production' && inputs.worker-secrets != ''
         with:
@@ -321,6 +344,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           P: ${{ inputs.release }}
           LATEST: ${{ inputs.release-latest }}
+          TITLE: ${{ inputs.release-title }}
         working-directory: .
         run: |
           set -euo pipefail
@@ -342,7 +366,7 @@ jobs:
               top=$(sed -n "s|^refs/tags/$P${day//./\\.}\.\([0-9][0-9]*\)$|\1|p" <<< "$taken" | sort -n | tail -n 1)
               tag="$P$day.$(( ${top:-1} + 1 ))"
             fi
-            args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$tag" --generate-notes)
+            args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "${TITLE:+$TITLE }$tag" --generate-notes)
             [ -z "$prev" ] || args+=(--notes-start-tag "$prev")
             if [ "$LATEST" = true ]; then args+=(--latest); else args+=(--latest=false); fi
             if gh release create "$tag" "${args[@]}"; then break; fi

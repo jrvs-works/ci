@@ -12,6 +12,8 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+    # Drop this filter only with previews: they need CI runs on PR branches.
+    branches: [main]
   # Only with previews: a label added to a PR whose CI is already green.
   # pull_request:
   #   types: [labeled]
