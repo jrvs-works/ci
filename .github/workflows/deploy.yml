@@ -42,7 +42,7 @@ on:
         type: string
         required: true
       build:
-        description: Optional build command, run before the deploy.
+        description: Optional build command, run at the repo root before the deploy.
         type: string
         default: ''
       op-environment-id:
@@ -108,6 +108,7 @@ on:
         type: string
         default: '22'
       working-directory:
+        description: Where the deploy command and the Worker secrets sync run.
         type: string
         default: .
     secrets:
@@ -300,8 +301,10 @@ jobs:
           key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
+        working-directory: .
       - name: Build
         if: inputs.build != ''
+        working-directory: .
         env:
           BUILD: ${{ inputs.build }}
         run: bash -eo pipefail -c "$BUILD"
